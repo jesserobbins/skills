@@ -508,6 +508,18 @@ def _readme_block(project_name: str, repos: list[str], canonical: Optional[str])
             "to wire it in.",
             "",
         ]
+    lines += [
+        "### What each tool reads",
+        "",
+        "| Tool | What it reads here |",
+        "|---|---|",
+        "| Codex, Cursor, Aider, Copilot, Windsurf, Zed, Warp, Jules, Devin, Duet, Dot, Evener, most new agents | `AGENTS.md`, natively |",
+        "| Claude Code | `CLAUDE.md` (one-line pointer to `AGENTS.md`) |",
+        "| Gemini CLI | `.gemini/settings.json` (points at `AGENTS.md`) |",
+        "| VS Code family | open `<project>.code-workspace` if present |",
+        "| Zed, JetBrains, Helix, vim | open the wrapper folder; terminal is the entry point |",
+        "",
+    ]
     lines += ["| Repo | Role |", "|---|---|"]
     for r in _ordered_folders(repos, canonical):
         marker = " *(canonical)*" if r == canonical else ""
@@ -553,15 +565,21 @@ def write_agents_md(
 ) -> tuple[Path, str]:
     """Write the wrapper-root AGENTS.md (the neutral core instruction file).
 
-    Write-if-absent: never clobber a hand-edited file. Delete it to regenerate.
+    Refresh-if-authored: text greenroom wrote itself -- the current render or any
+    superseded generation in templates/legacy/ -- is rewritten to the current
+    render, so a template reword reaches wrappers that already exist. Anything
+    else is hand-edited and is never clobbered.
     """
     path = wrapper / "AGENTS.md"
-    if path.exists():
-        return path, "exists"
     subs = {
         "{{PROJECT_NAME}}": project_name,
         "{{CANONICAL_DIR_NAME}}": canonical or f"{project_name}-public",
     }
+    if path.exists():
+        if path.read_text().rstrip() not in _authored_wrapper_renders(subs):
+            return path, "exists"
+        path.write_text(render_template("wrapper_AGENTS.md", subs))
+        return path, "refreshed"
     path.write_text(render_template("wrapper_AGENTS.md", subs))
     return path, "created"
 
