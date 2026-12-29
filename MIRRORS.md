@@ -33,11 +33,12 @@ otherwise hand-maintained and drifts.
 - **One way.** The source repo is canonical; nothing here is ever pushed back.
   Edit the skill in its own repo and cut a release.
 - **Report issues upstream**, against the source repository.
-- Either install path works and fetches an identical payload:
+- Either install path fetches an identical payload. The skills.sh catalog
+  path is the primary one; the source repo is the direct path.
 
   ```sh
-  npx skills add jesserobbins/greenroom                  # canonical
-  npx skills add jesserobbins/skills --skill greenroom   # this mirror
-  npx skills add jesserobbins/refine-and-polish --skill roborev-refine-and-polish # canonical
-  npx skills add jesserobbins/skills --skill roborev-refine-and-polish # this mirror
+  npx skills add jesserobbins/skills --skill greenroom                   # primary: skills.sh catalog
+  npx skills add jesserobbins/greenroom                                 # direct: source repo
+  npx skills add jesserobbins/skills --skill roborev-refine-and-polish   # primary: skills.sh catalog
+  npx skills add jesserobbins/refine-and-polish --skill roborev-refine-and-polish # direct: source repo
   ```

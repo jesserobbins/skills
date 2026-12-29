@@ -19,9 +19,11 @@ Then browse and install with `/plugin`.
 **Or take one directly.** Both skills are also published as standalone skills, which work on Claude Code, Codex, Cursor, and the other agents the [skills CLI](https://www.skills.sh) supports:
 
 ```sh
-npx skills add jesserobbins/greenroom
-npx skills add jesserobbins/refine-and-polish --skill roborev-refine-and-polish
+npx skills add jesserobbins/skills --skill greenroom
+npx skills add jesserobbins/skills --skill roborev-refine-and-polish
 ```
+
+That installs from this repo's copy on skills.sh (`jesserobbins/skills/greenroom`, `jesserobbins/skills/roborev-refine-and-polish`). The direct path is the source repo, for example `npx skills add jesserobbins/greenroom`. Both fetch the same files. The source repo stays canonical for edits and issue reports. The copy here is refreshed from each release, so it can lag a release by up to a day.
 
 The two channels are independent: the marketplace is Claude Code plugins, `npx skills` is any agent. Neither needs the other.
 
@@ -39,7 +41,7 @@ Mirrored into this repo under `skills/greenroom`, refreshed from each release â€
 
 Keeps a long [roborev](https://roborev.io) refine loop honest: a private ledger tracking every finding across iterations and reviewers, so you can tell a regression from a repeat from a loop, defend a deliberate design call, and decide when to stop.
 
-Also on skills.sh: [`jesserobbins/roborev-refine-and-polish`](https://www.skills.sh/jesserobbins/roborev-refine-and-polish)
+Also on skills.sh: [`jesserobbins/refine-and-polish`](https://skills.sh/jesserobbins/refine-and-polish)
 
 Mirrored into this repo under `skills/roborev-refine-and-polish`, refreshed from each release â€” see [MIRRORS.md](./MIRRORS.md). The source repo is canonical; report issues there.
 
