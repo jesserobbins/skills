@@ -22,10 +22,12 @@ import hashlib
 import json
 import os
 import re
+import secrets
 import shlex
 import shutil
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 from typing import Optional
 
@@ -34,6 +36,7 @@ SKILL_DIR = SCRIPT_DIR.parent
 TEMPLATES_DIR = SKILL_DIR / "templates"
 
 PRIVATE_SUBDIRS = ["docs", "notes", "drafts", "reviews", "research"]
+SUPERPOWERS_SUBDIRS: list[str] = ["docs/superpowers/specs", "docs/superpowers/plans"]
 
 # Branch-name prefixes whose unmerged tips signal private-bound work.
 # Retroactive heuristic: files reachable from these refs but not from the
@@ -520,7 +523,7 @@ def _readme_block(project_name: str, repos: list[str], canonical: Optional[str])
         "| Zed, JetBrains, Helix, vim | open the wrapper folder; terminal is the entry point |",
         "",
     ]
-    lines += ["| Repo | Role |", "|---|---|"]
+    lines += ["### Repos", "", "| Repo | Role |", "|---|---|"]
     for r in _ordered_folders(repos, canonical):
         marker = " *(canonical)*" if r == canonical else ""
         lines.append(f"| `{r}/`{marker} | {_repo_role(r)} |")
@@ -560,15 +563,41 @@ def write_workspace_readme(
     return readme, "skipped"
 
 
+def _writability_probe_error(path: Path) -> Optional[OSError]:
+    """Return the error from opening `path` for append, or None if it is
+    writable and may be replaced.
+
+    os.replace succeeds even when the destination file itself is unwritable
+    (a rename needs only directory write permission), and _write_text_atomic
+    replaces via rename -- so a 0444 file would be silently overwritten.
+    Opening for append fails on an unwritable file without truncating it,
+    which makes it the probe: callers warn and leave the file untouched when
+    this returns an error.
+    """
+    try:
+        with open(path, "a"):
+            pass
+    except OSError as exc:
+        return exc
+    return None
+
+
 def write_agents_md(
-    wrapper: Path, project_name: str, canonical: Optional[str]
+    wrapper: Path, project_name: str, repos: list[str], canonical: Optional[str]
 ) -> tuple[Path, str]:
     """Write the wrapper-root AGENTS.md (the neutral core instruction file).
 
     Refresh-if-authored: text greenroom wrote itself -- the current render or any
-    superseded generation in templates/legacy/ -- is rewritten to the current
-    render, so a template reword reaches wrappers that already exist. Anything
-    else is hand-edited and is never clobbered.
+    superseded generation in templates/legacy/, rendered with ANY canonical dir
+    name greenroom could have used -- each repo now under the wrapper, or the
+    `<project>-public` fallback it applies before a public repo exists, plus
+    the canonical name the file's own "Where to work" line records (a repo
+    that has since been renamed or removed) -- is rewritten to the current
+    render, so a template reword reaches wrappers that already exist and a
+    canonical that moved (wrapper scaffolded before its public repo, then the
+    public repo appeared) still refreshes instead of going stale behind an
+    `(exists)`. Matching stays whole-file against authored renders only:
+    anything else is hand-edited and is never clobbered.
     """
     path = wrapper / "AGENTS.md"
     subs = {
@@ -576,11 +605,36 @@ def write_agents_md(
         "{{CANONICAL_DIR_NAME}}": canonical or f"{project_name}-public",
     }
     if path.exists():
-        if path.read_text().rstrip() not in _authored_wrapper_renders(subs):
+        try:
+            existing = path.read_text().rstrip()
+        except (OSError, UnicodeDecodeError) as exc:
+            warn(f"{path} could not be read ({exc}); leaving it untouched")
+            return path, "skipped (unreadable)"
+        if _authored_canonical_in(existing, project_name, repos) is None:
             return path, "exists"
-        path.write_text(render_template("wrapper_AGENTS.md", subs))
+        rendered = render_template("wrapper_AGENTS.md", subs)
+        if existing == rendered.rstrip():
+            return path, "current"
+        # os.replace succeeds even when the destination file itself is
+        # unwritable (a rename needs only directory write permission), so
+        # probe writability first -- see _writability_probe_error. Without
+        # this, a 0444 AGENTS.md would be silently replaced instead of
+        # skipped.
+        exc = _writability_probe_error(path)
+        if exc is not None:
+            warn(f"{path} is not writable ({exc}); leaving it untouched")
+            return path, "skipped (unwritable)"
+        try:
+            _write_text_atomic(path, rendered, carry_mode_from=path)
+        except OSError as exc:
+            warn(f"{path} could not be written ({exc}); leaving it untouched")
+            return path, "skipped (unwritable)"
         return path, "refreshed"
-    path.write_text(render_template("wrapper_AGENTS.md", subs))
+    try:
+        _write_text_atomic(path, render_template("wrapper_AGENTS.md", subs))
+    except OSError as exc:
+        warn(f"{path} could not be written ({exc})")
+        raise
     return path, "created"
 
 
@@ -631,47 +685,257 @@ def write_gemini_settings(wrapper: Path) -> tuple[Path, str]:
     return settings_path, status
 
 
-def write_greenroom_marker(wrapper: Path) -> Path:
+# Persistent-choice warnings share one tail so they stay in sync: every
+# path that leaves an explicit --canonical choice unrecorded (unreadable
+# marker, non-object marker, unwritable marker, failed atomic write)
+# appends it.
+_PERSIST_WARNING = (
+    "an explicit --canonical choice will not persist to later syncs"
+)
+
+
+def _retained_choice_note(previous: object) -> str:
+    """The clause naming the older explicit choice a failed write leaves in place.
+
+    Appended to the persistence warning when the loaded marker already
+    records an explicit canonical: the new choice is lost, but the recorded
+    one still rules later plain syncs, and the warning should say which.
+    `previous` must be read BEFORE the marker dict is overwritten with the
+    new choice.
+    """
+    if isinstance(previous, str):
+        return f"; later plain syncs will keep using '{previous}'"
+    return ""
+
+
+def write_greenroom_marker(
+    wrapper: Path, canonical_explicit: Optional[str] = None
+) -> Path:
     """Write the editor-neutral wrapper identity marker, write-if-absent.
 
     Existence is the signal; content is a schema version only. Never store repo
-    lists or the canonical name — they go stale and are derivable. Lives at the
-    non-git wrapper root, so (unlike .gemini/settings.json) it needs no
+    lists or the plain canonical name — they go stale and are derivable. Lives
+    at the non-git wrapper root, so (unlike .gemini/settings.json) it needs no
     .git/info/exclude handling. An existing marker is left untouched so a future
     schema bump is a deliberate migration, not an accidental overwrite.
+
+    The one exception to "derivable only": `canonical_explicit`. When sync is
+    run with an explicit --canonical, that choice is user intent, not
+    derivable state -- the AGENTS.md render it produces can be byte-identical
+    to the scaffold default (which IS provisional), so the render alone
+    cannot distinguish an explicit private canonical from the scaffold
+    fallback. The marker records it, and _sync_canonical keeps honoring the
+    recorded name on later plain syncs. `new`/`retrofit` never pass it, so
+    their markers stay minimal.
     """
     path = wrapper / GREENROOM_MARKER
-    if not path.exists():
-        # Explicit utf-8 to match _has_greenroom_marker's reader (writer/reader
-        # symmetry, regardless of the host's locale default encoding).
-        path.write_text(json.dumps({"schema": 1}) + "\n", encoding="utf-8")
+    if canonical_explicit is None:
+        if not path.exists():
+            # Explicit utf-8 to match _has_greenroom_marker's reader (writer/reader
+            # symmetry, regardless of the host's locale default encoding).
+            path.write_text(json.dumps({"schema": 1}) + "\n", encoding="utf-8")
+        return path
+    data: dict = {}
+    previous: object = None
+    if path.exists():
+        try:
+            loaded = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+            warn(f"{path} is not readable JSON; leaving it untouched; "
+                 f"{_PERSIST_WARNING}")
+            return path
+        if not isinstance(loaded, dict):
+            warn(f"{path} is not a JSON object; leaving it untouched; "
+                 f"{_PERSIST_WARNING}")
+            return path
+        if loaded.get("canonical_explicit") == canonical_explicit:
+            # The request is already on record: rewriting would only risk a
+            # spurious "will not persist" warning on a read-only marker for
+            # a choice that IS already in effect. Leave the marker alone.
+            return path
+        previous = loaded.get("canonical_explicit")
+        data = loaded
+    data["canonical_explicit"] = canonical_explicit
+    data.setdefault("schema", 1)
+    existed = path.exists()
+    payload = json.dumps(data) + "\n"
+    if existed:
+        # Same probe write_agents_md applies before replacing AGENTS.md:
+        # os.replace ignores the destination file's own mode, so without it
+        # a read-only marker would be silently overwritten.
+        exc = _writability_probe_error(path)
+        if exc is not None:
+            warn(f"{path} is not writable ({exc}); leaving it untouched; "
+                 f"{_PERSIST_WARNING}{_retained_choice_note(previous)}")
+            return path
+    try:
+        _write_text_atomic(path, payload, carry_mode_from=path if existed else None)
+    except OSError as exc:
+        warn(f"could not update {path}: {exc}; leaving it untouched; "
+             f"{_PERSIST_WARNING}{_retained_choice_note(previous)}")
     return path
 
 
-def _authored_wrapper_renders(subs: dict[str, str]) -> set[str]:
+def _recorded_explicit_canonical(wrapper: Path, repos: list[str]) -> Optional[str]:
+    """The explicitly-chosen canonical recorded in the .greenroom marker, if any.
+
+    Marker format (stable): a `canonical_explicit` key added by
+    write_greenroom_marker when sync runs with an explicit --canonical; the
+    key is absent from markers written by new/retrofit and by plain syncs.
+    Only a name that is still a repo under the wrapper resolves; anything
+    else (missing key, stale name, malformed marker) returns None and the
+    normal evidence ladder runs.
+    """
+    path = wrapper / GREENROOM_MARKER
+    if not path.exists():
+        return None
+    try:
+        loaded = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        return None
+    if not isinstance(loaded, dict):
+        return None
+    recorded = loaded.get("canonical_explicit")
+    if isinstance(recorded, str) and recorded in repos:
+        return recorded
+    return None
+
+def _authored_wrapper_renders(
+    project_name: str, canonical_values: "list[str] | tuple[str, ...]"
+) -> set[str]:
     """Every wrapper-orientation text greenroom has ever written, normalized.
 
-    The current wrapper_AGENTS.md plus each superseded generation in
-    templates/legacy/. A missing or unreadable legacy dir is not fatal: the
-    current template alone still matches wrappers from this release.
+    For each candidate canonical dir name: the current wrapper_AGENTS.md plus
+    each superseded generation in templates/legacy/, rendered with that
+    canonical. A missing or unreadable legacy dir is not fatal: the current
+    template alone still matches wrappers from this release.
     """
-    renders = {render_template("wrapper_AGENTS.md", subs).rstrip()}
-    legacy_dir = TEMPLATES_DIR / "legacy"
-    if not legacy_dir.is_dir():
-        return renders
-    for path in sorted(legacy_dir.glob("wrapper_AGENTS.*.md")):
-        try:
-            text = path.read_text(encoding="utf-8")
-        except (OSError, UnicodeDecodeError):
+    renders: set[str] = set()
+    for canonical in canonical_values:
+        subs = {
+            "{{PROJECT_NAME}}": project_name,
+            "{{CANONICAL_DIR_NAME}}": canonical,
+        }
+        renders.add(render_template("wrapper_AGENTS.md", subs).rstrip())
+        legacy_dir = TEMPLATES_DIR / "legacy"
+        if not legacy_dir.is_dir():
             continue
-        for k, v in subs.items():
-            text = text.replace(k, v)
-        renders.add(text.rstrip())
+        for path in sorted(legacy_dir.glob("wrapper_AGENTS.*.md")):
+            try:
+                text = path.read_text(encoding="utf-8")
+            except (OSError, UnicodeDecodeError):
+                continue
+            for k, v in subs.items():
+                text = text.replace(k, v)
+            renders.add(text.rstrip())
     return renders
 
 
+def _canonical_names_in(text: str) -> list[str]:
+    """Canonical dir names a wrapper orientation file itself names.
+
+    Every wrapper template generation renders the canonical repo into its
+    "Where to work" section as ``- `<name>/` -- the public code ...``. That
+    line is the file's own record of which canonical it was rendered with --
+    including a name for a repo that has since been renamed or removed, which
+    no directory listing can supply.
+    """
+    # Widen past [a-z0-9-]: a custom `--private-name Private.Notes` or an
+    # uppercase name is a legal dir name, and the file is the only record of
+    # a canonical that was renamed or removed. Anything except a backtick and
+    # a slash is safe here -- matching stays whole-file against authored
+    # renders only, so the widened capture cannot match hand-edited text.
+    return re.findall(r"^- `([^`/]+)/` -- the public code", text, re.MULTILINE)
+
+
+def _authored_canonical_in(
+    text: str, project_name: str, repos: list[str]
+) -> Optional[str]:
+    """The canonical used by the authored render that matches `text`, or None.
+
+    Candidates: every repo now under the wrapper, the `<project>-public`
+    fallback, and the canonical name the file itself names (so a render whose
+    repo has since been renamed away still matches its own text). Matching
+    stays whole-file against authored renders only -- a hand-edited file
+    matches no candidate and returns None, exactly as before.
+    """
+    candidates = sorted(
+        set(repos) | {f"{project_name}-public"} | set(_canonical_names_in(text))
+    )
+    stripped = text.rstrip()
+    for canonical in candidates:
+        if stripped in _authored_wrapper_renders(project_name, [canonical]):
+            return canonical
+    return None
+
+
+def _write_text_atomic(
+    path: Path, text: str, carry_mode_from: Optional[Path] = None
+) -> None:
+    """Write `text` to `path` atomically: unique temp file in the dir, then replace.
+
+    A plain write_text truncates the destination before writing, so a crash
+    mid-write leaves empty or partial content -- which the next sync then
+    classifies as hand-edited, permanently stranding the file. The temp file
+    created with a unique, exclusively-created name in the destination's
+    directory so os.replace's rename stays within one filesystem. A unique
+    name means a user's own `<name>.tmp` file (a draft or backup) is never
+    mistaken for staging space, and concurrent syncs cannot share a staging
+    path. Either step failing removes only the temp file greenroom created
+    and leaves the original untouched.
+
+    `carry_mode_from`: when given (the refresh path passes the file being
+    replaced), the staging file stays private (mkstemp's 0600) and the
+    original's mode is applied to it before the replace -- a 0600 file
+    stays 0600. A fresh create opens the staging file with mode 0666 at
+    creation time, so the kernel applies the process umask AND any
+    directory default-ACL policy in one step, exactly as a plain
+    write_text would.
+    """
+    tmp_path: Path
+    if carry_mode_from is not None:
+        # Refresh: stage privately (mkstemp's 0600), then copy the
+        # destination's own mode before the replace. mkstemp also never
+        # chmods, so the staged file is never briefly more permissive than
+        # either the original or the final mode.
+        fd, tmp_name = tempfile.mkstemp(
+            prefix=f".{path.name}.", suffix=".tmp", dir=path.parent
+        )
+        tmp_path = Path(tmp_name)
+    else:
+        # Fresh create: let the kernel apply umask/ACL policy at open time
+        # (mode 0666 & ~umask), instead of creating 0600 and chmod-ing it
+        # back up -- which would override a directory's default-ACL policy
+        # on Linux. Retry loop only to keep mkstemp's exclusive-creation
+        # guarantee for the unique name.
+        while True:
+            tmp_name = f".{path.name}.{secrets.token_hex(8)}.tmp"
+            # Anchor the staged path to the destination's directory now:
+            # the failure handler below must clean up THIS file, not a
+            # same-named path resolved against the process cwd (which a
+            # CLI run from outside the wrapper makes a different file).
+            tmp_path = path.parent / tmp_name
+            try:
+                fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666)
+                break
+            except FileExistsError:
+                continue
+    try:
+        with os.fdopen(fd, "w") as f:
+            f.write(text)
+        if carry_mode_from is not None:
+            shutil.copymode(carry_mode_from, tmp_path)
+        os.replace(tmp_path, path)
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+
 def migrate_claude_to_agents(
-    wrapper: Path, project_name: str, canonical: Optional[str]
+    wrapper: Path,
+    project_name: str,
+    repos: list[str],
+    canonical: Optional[str],
 ) -> Optional[tuple[Path, str]]:
     """Migrate a greenroom-authored CLAUDE.md to AGENTS.md + pointer, in place.
 
@@ -679,9 +943,13 @@ def migrate_claude_to_agents(
 
     Detection rule: CLAUDE.md content (normalized) equals what greenroom would
     write from the wrapper_AGENTS.md template -- the current one, or ANY
-    superseded generation in templates/legacy/ -- with the same
-    project/canonical subs. If it matches none of them, it is hand-edited and
-    left alone.
+    superseded generation in templates/legacy/ -- rendered with ANY canonical
+    dir name greenroom could have used: each repo now under the wrapper, the
+    `<project>-public` fallback, and the canonical name the file's own "Where
+    to work" line records (a repo that has since been renamed or removed). If
+    it matches none of them, it is hand-edited and left alone. A legacy CLAUDE.md
+    rendered with the private repo as canonical stays migratable even after a
+    public repo appears and moves the current canonical.
 
     The legacy generations are load-bearing, not housekeeping. The wrappers that
     still need this migration were scaffolded by an OLDER greenroom, so their
@@ -702,14 +970,8 @@ def migrate_claude_to_agents(
     if not claude_path.exists():
         return None
 
-    subs = {
-        "{{PROJECT_NAME}}": project_name,
-        "{{CANONICAL_DIR_NAME}}": canonical or f"{project_name}-public",
-    }
-    expected = render_template("wrapper_AGENTS.md", subs)
-
     actual = claude_path.read_text()
-    if actual.rstrip() not in _authored_wrapper_renders(subs):
+    if _authored_canonical_in(actual, project_name, repos) is None:
         warn(
             f"CLAUDE.md looks hand-edited; add `@AGENTS.md` at the top yourself "
             f"or let it stand. Migration skipped for {claude_path}"
@@ -718,6 +980,11 @@ def migrate_claude_to_agents(
 
     # Greenroom-authored: write AGENTS.md with the content, overwrite CLAUDE.md
     # to be the pointer.
+    subs = {
+        "{{PROJECT_NAME}}": project_name,
+        "{{CANONICAL_DIR_NAME}}": canonical or f"{project_name}-public",
+    }
+    expected = render_template("wrapper_AGENTS.md", subs)
     agents_path.write_text(expected)
     claude_path.write_text("@AGENTS.md\n")
     info(f"  migrated: CLAUDE.md → AGENTS.md + pointer ({wrapper})")
@@ -1033,6 +1300,29 @@ def write_private_scaffold(
         d.mkdir()
         (d / ".gitkeep").touch()
 
+    ensure_superpowers_dirs(private_dir)
+
+
+def ensure_superpowers_dirs(private_dir: Path) -> list[str]:
+    """Create the superpowers doc folders under the private repo if absent.
+
+    Returns the relative paths of anything it created — a folder or a
+    .gitkeep restored inside an existing folder — and is empty when
+    everything already existed. Counting a .gitkeep repair as created is
+    what makes sync report `(added)`, so the user sees why an untracked
+    .gitkeep appeared. Existing folders and .gitkeeps are never touched.
+    """
+    created: list[str] = []
+    for sub in SUPERPOWERS_SUBDIRS:
+        d = private_dir / sub
+        if not d.exists():
+            d.mkdir(parents=True, exist_ok=True)
+        keep = d / ".gitkeep"
+        if not keep.exists():
+            keep.touch()
+            created.append(sub)
+    return created
+
 
 def check_plugin_configs(old_path: Path) -> list[Path]:
     """Return list of Claude Code config files referencing the old repo path."""
@@ -1211,7 +1501,12 @@ def cmd_retrofit(args: argparse.Namespace) -> None:
         fork_path = None
 
     repos = discover_repos(wrapper)
-    canonical = choose_canonical(repos, known_public=public_dir_name)
+    # Honor a recorded explicit canonical (from a prior sync --canonical)
+    # before falling back to the automatic choice, so retrofit and the next
+    # sync don't fight over the rendered pointers.
+    canonical = _recorded_explicit_canonical(wrapper, repos) or choose_canonical(
+        repos, known_public=public_dir_name
+    )
     if should_write_workspace(wrapper, getattr(args, "workspace", None)):
         workspace_path = write_code_workspace(wrapper, project_name, repos, canonical)
     else:
@@ -1219,7 +1514,7 @@ def cmd_retrofit(args: argparse.Namespace) -> None:
     grant_paths = write_all_grants(wrapper, repos)  # Claude adapter: stray-launch safety net
     write_per_repo_claude_pointers(wrapper, repos)  # per-repo CLAUDE.md where AGENTS.md exists
     readme_path, readme_state = write_workspace_readme(wrapper, project_name, repos, canonical)
-    agents_path, agents_state = write_agents_md(wrapper, project_name, canonical)
+    agents_path, agents_state = write_agents_md(wrapper, project_name, repos, canonical)
     claude_path, claude_state = write_claude_pointer(wrapper)  # Claude adapter: wrapper pointer
     gemini_path, gemini_state = write_gemini_settings(wrapper)  # Gemini adapter
     write_greenroom_marker(wrapper)  # editor-neutral wrapper identity
@@ -1321,7 +1616,7 @@ def cmd_new(args: argparse.Namespace) -> None:
     grant_paths = write_all_grants(wrapper, repos)  # Claude adapter: stray-launch safety net
     write_per_repo_claude_pointers(wrapper, repos)  # per-repo CLAUDE.md where AGENTS.md exists
     readme_path, readme_state = write_workspace_readme(wrapper, project_name, repos, canonical)
-    agents_path, agents_state = write_agents_md(wrapper, project_name, canonical)
+    agents_path, agents_state = write_agents_md(wrapper, project_name, repos, canonical)
     claude_path, claude_state = write_claude_pointer(wrapper)  # Claude adapter: wrapper pointer
     gemini_path, gemini_state = write_gemini_settings(wrapper)  # Gemini adapter
     write_greenroom_marker(wrapper)  # editor-neutral wrapper identity
@@ -1345,6 +1640,142 @@ def cmd_new(args: argparse.Namespace) -> None:
     info(f"  .gemini/settings.json: {gemini_path} ({gemini_state}) [Gemini adapter]")
 
     print_repo_creation_offer(wrapper, repos)
+
+
+PRIVATE_ROLE_RE = re.compile(
+    r"Private notes for the `([^`]+)` project\. "
+    r"The public code repo is the sibling directory `\.\./([^`/]+)/`\."
+)
+PRIVATE_SELF_RE = re.compile(
+    r"(?:A launch inside|Launching directly inside) `([^`/]+)/` "
+    r"(?:puts|fragments) session history (?:in|into) a separate bucket"
+)
+
+
+def _configured_roles(
+    wrapper: Path, repos: list[str], project_name: str
+) -> tuple[Optional[str], Optional[str]]:
+    """Recover the wrapper's configured private and public repo names.
+
+    The private scaffold renders the configured public dir name into the
+    private repo's own AGENTS.md (write_private_scaffold writes it once;
+    sync never rewrites a member repo's AGENTS.md), so the wrapper's
+    configured roles stay recoverable on every later sync -- including a
+    custom `--private-name notes` that no `-private` suffix would ever
+    reveal. A repo counts as the configured private only when its
+    AGENTS.md matches the scaffold render and names its own directory as
+    the private side; hand-edited files and other projects' scaffolds
+    carry no role evidence.
+
+    Both shipped generations of the private scaffold must match. The
+    role sentence is identical in the 0.2.0-alpha template (38ae599) and
+    the current one; the self sentence was reworded -- "Launching
+    directly inside `Z/` fragments session history into a separate
+    bucket" became "A launch inside `Z/` puts session history in a
+    separate bucket". Private scaffolds are never rewritten by sync, so
+    wrappers scaffolded by the older greenroom still carry the older
+    wording and must still resolve.
+    """
+    for repo in repos:
+        try:
+            text = (wrapper / repo / "AGENTS.md").read_text()
+        except (OSError, UnicodeDecodeError):
+            continue
+        role = PRIVATE_ROLE_RE.search(text)
+        if role is None or role.group(1) != project_name:
+            continue
+        self_named = PRIVATE_SELF_RE.search(text)
+        if self_named is None or self_named.group(1) != repo:
+            continue
+        return repo, role.group(2)
+    return None, None
+
+
+def _sync_canonical(
+    wrapper: Path, project_name: str, repos: list[str], explicit: Optional[str]
+) -> Optional[str]:
+    """Pick sync's canonical, respecting the wrapper's configured public name.
+
+    The AGENTS.md greenroom is about to rewrite is itself evidence of the
+    wrapper's configured public name: if it matches an authored render whose
+    canonical is a repo that still exists here, a plain sync must keep that
+    choice -- `choose_canonical(repos)` re-derives canonical from the bare
+    directory listing and downgrades a custom public name (e.g.
+    `--public-name source`) to the first repo alphabetically. Order: an
+    explicit --canonical wins; then the configured-role promotion below;
+    then the file's own canonical, if that repo still exists; then the
+    plain directory-listing fallback.
+
+    Evidence comes from AGENTS.md, or -- in a legacy layout where only
+    CLAUDE.md exists (it may hold the authored wrapper render itself) --
+    from CLAUDE.md with the same authored-render matching. Without the
+    second source, a plain sync in a legacy wrapper falls back to
+    choose_canonical, and the migration then rewrites the file with that
+    fallback canonical instead of the one the wrapper was configured with
+    (a custom public name is unrecoverable afterward). A CLAUDE.md pointer
+    ("@AGENTS.md") matches no render and is ignored, as before.
+
+    An explicit --canonical is also recorded in the wrapper's .greenroom
+    marker (`canonical_explicit`, written by write_greenroom_marker): the
+    render it produces can be byte-identical to the scaffold default --
+    `sync --canonical demo-private` in a private-only wrapper writes
+    exactly what plain sync would have written -- so on the NEXT plain
+    sync the render alone cannot distinguish an explicit private choice
+    from the provisional scaffold default, and the configured-role
+    promotion would steal the canonical the moment the configured public
+    repo appears. The marker is user intent, not derivable state, so it
+    is the one exception to the marker's write-only-schema rule. The
+    recorded name is honored only while it is still a repo under the
+    wrapper; otherwise the ladder below runs as before. A later explicit
+    --canonical re-records over it. Markers written by new/retrofit and
+    by plain syncs carry no key, so the scaffold-default behavior --
+    promote once the configured public appears -- is untouched.
+
+    A `-private` name proves nothing: provisionality is a role, not a
+    suffix. The file's canonical is provisional exactly when it names the
+    CONFIGURED private repo -- the scaffold render happened before any
+    public repo existed, so the template had nothing else to name. The
+    private scaffold's own AGENTS.md records both configured names
+    (_configured_roles), and the one newer signal that outranks the
+    recorded canonical is the configured public repo now existing: adopt
+    it. Without this, a plain sync keeps calling the private notes repo
+    "the published repo" forever. Everything else keeps the recorded
+    canonical: a `demo-docs` fork dropped next to a private-only wrapper
+    never steals it, a custom `--private-name notes` is still recognized
+    as the private side, and a public repo that happens to be named
+    `release-private` is never demoted. The same keep is what makes an
+    explicit --canonical keep winning on later plain syncs -- the render
+    it produced records the choice -- and `--canonical` still overrides
+    on the sync where it is passed.
+    """
+    if explicit:
+        return explicit
+    recorded = _recorded_explicit_canonical(wrapper, repos)
+    if recorded is not None:
+        return recorded
+    agents_path = wrapper / "AGENTS.md"
+    file_canonical: Optional[str] = None
+    claude_path = wrapper / "CLAUDE.md"
+    evidence_path = agents_path if agents_path.exists() else claude_path
+    if evidence_path.exists():
+        try:
+            existing = evidence_path.read_text()
+        except (OSError, UnicodeDecodeError):
+            existing = ""
+        file_canonical = _authored_canonical_in(existing, project_name, repos)
+    configured_private, configured_public = _configured_roles(
+        wrapper, repos, project_name
+    )
+    if (
+        file_canonical is not None
+        and file_canonical == configured_private
+        and configured_public is not None
+        and configured_public in repos
+    ):
+        return configured_public
+    if file_canonical and file_canonical in repos:
+        return file_canonical
+    return choose_canonical(repos)
 
 
 def cmd_sync(args: argparse.Namespace) -> None:
@@ -1374,11 +1805,37 @@ def cmd_sync(args: argparse.Namespace) -> None:
         die(f"no git repos found under {wrapper}")
 
     project_name = args.name or wrapper.name
-    canonical = args.canonical or choose_canonical(repos)
+    canonical = _sync_canonical(wrapper, project_name, repos, args.canonical)
     if canonical not in repos:
         die(f"canonical '{canonical}' is not a repo under {wrapper}; choices: {', '.join(repos)}")
 
-    migrate_claude_to_agents(wrapper, project_name, canonical)  # legacy layout migration
+    # Superpowers doc folders: created before any other write, so an
+    # unwritable private repo warns and exits here instead of surfacing
+    # later as a raw OSError from a per-repo write (e.g. the .claude/
+    # grants mkdir). The configured private repo wins -- role evidence in
+    # its own AGENTS.md reveals a custom `--private-name` no suffix would,
+    # and covers a private-canonical wrapper, where the name-convention
+    # lookup's src exclusion would hide the private repo (it IS the
+    # canonical). The convention lookup stays as the fallback for legacy
+    # `private/` dirs and hand-edited scaffolds; no line when the wrapper
+    # has no private repo at all.
+    superpowers_state: Optional[str] = None
+    configured_private, _configured_public = _configured_roles(
+        wrapper, repos, project_name
+    )
+    if configured_private is not None:
+        private_dir = wrapper / configured_private
+    else:
+        private_dir = _find_existing_private(wrapper, project_name, wrapper / canonical)
+    if private_dir is not None:
+        try:
+            sp_created = ensure_superpowers_dirs(private_dir)
+        except OSError as e:
+            warn(f"superpowers folders not fully created in {private_dir.name}: {e}")
+            sys.exit(1)
+        superpowers_state = "added" if sp_created else "present"
+
+    migrate_claude_to_agents(wrapper, project_name, repos, canonical)  # legacy layout migration
 
     if should_write_workspace(wrapper, getattr(args, "workspace", None)):
         workspace_path = write_code_workspace(wrapper, project_name, repos, canonical)
@@ -1387,10 +1844,12 @@ def cmd_sync(args: argparse.Namespace) -> None:
     grant_paths = write_all_grants(wrapper, repos)  # Claude adapter: stray-launch safety net
     write_per_repo_claude_pointers(wrapper, repos)  # per-repo CLAUDE.md where AGENTS.md exists
     readme_path, readme_state = write_workspace_readme(wrapper, project_name, repos, canonical)
-    agents_path, agents_state = write_agents_md(wrapper, project_name, canonical)
+    agents_path, agents_state = write_agents_md(wrapper, project_name, repos, canonical)
     claude_path, claude_state = write_claude_pointer(wrapper)  # Claude adapter: wrapper pointer
     gemini_path, gemini_state = write_gemini_settings(wrapper)  # Gemini adapter
-    write_greenroom_marker(wrapper)  # editor-neutral wrapper identity
+    write_greenroom_marker(
+        wrapper, canonical_explicit=args.canonical or None
+    )  # identity + explicit choice record
 
     info("")
     info(f"synced {project_name}:")
@@ -1407,6 +1866,8 @@ def cmd_sync(args: argparse.Namespace) -> None:
     info(f"  AGENTS.md:  {agents_path} ({agents_state})")
     info(f"  CLAUDE.md:  {claude_path} ({claude_state}) [Claude adapter]")
     info(f"  .gemini/settings.json: {gemini_path} ({gemini_state}) [Gemini adapter]")
+    if superpowers_state is not None:
+        info(f"  superpowers: specs/, plans/ ({superpowers_state})")
     if readme_state == "skipped":
         info(f"  note: {readme_path} has no greenroom markers; left it alone. "
              "Delete it (or paste the map block in) to have sync manage it.")
@@ -1831,7 +2292,15 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_sync.add_argument("--wrapper", help="Wrapper dir (default: detect from cwd)")
     p_sync.add_argument("--name", help="Project name (default: wrapper basename)")
-    p_sync.add_argument("--canonical", help="Canonical repo dir name (default: prefer a *-public repo)")
+    p_sync.add_argument(
+        "--canonical",
+        help=(
+            "Canonical repo dir name (default: prefer a *-public repo). The choice "
+            "is remembered in the .greenroom marker and reused by later syncs until "
+            "you pass --canonical with a different repo name (there is no dedicated "
+            "reset flag)"
+        ),
+    )
     _add_workspace_flags(p_sync)
     p_sync.set_defaults(func=cmd_sync)
 

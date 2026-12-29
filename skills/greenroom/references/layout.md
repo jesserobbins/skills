@@ -20,6 +20,8 @@
 │   ├── .claude/settings.local.json  # Claude safety-net grant for sibling repos (git-excluded)
 │   ├── README.md
 │   ├── docs/      # design docs, RFCs, ADR drafts
+│   │   ├── superpowers/specs/  # dated designs from brainstorming
+│   │   └── superpowers/plans/  # dated plans from writing-plans
 │   ├── notes/     # dated working notes
 │   ├── drafts/    # PR/issue/blog drafts
 │   ├── reviews/   # private notes on PRs
@@ -61,8 +63,9 @@ the agents that need a pointer:
 
 New agents (Duet, Dot, Evener, and whatever ships next) read `AGENTS.md`
 natively, like the 25+ tools above. greenroom writes them no config. When a new
-agent appears, no greenroom change is needed: the wrapper AGENTS.md names it in
-its what-each-tool-reads table via the next `sync`.
+agent appears, no greenroom change and no `sync` are needed. An agent with
+native `AGENTS.md` support uses the wrapper right away. The what-each-tool-reads
+table names examples greenroom ships with; it is a fixed list, not a registry.
 
 **Access for all agents comes from the wrapper launch.** When an agent starts at
 the wrapper, every child repo is under cwd and reachable. The per-agent grant
