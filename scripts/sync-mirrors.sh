@@ -76,7 +76,8 @@ for entry in $MIRRORS; do
   # rather than by hand, which is how it drifted twice in a day.
   version="${tag#v}"
   if [ -z "$CHECK_ONLY" ]; then
-    python3 - "$REPO_ROOT/README.md" "$src" "$version" <<'PY'
+    # <path-in-source>, not <owner/repo>: the label key is the skill directory name.
+  python3 - "$REPO_ROOT/README.md" "$src_path" "$version" <<'PY'
 import re, sys, pathlib
 readme, src, version = pathlib.Path(sys.argv[1]), sys.argv[2], sys.argv[3]
 name = src.split("/")[-1]
