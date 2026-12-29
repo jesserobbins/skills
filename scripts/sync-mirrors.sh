@@ -77,7 +77,7 @@ for entry in $MIRRORS; do
   version="${tag#v}"
   if [ -z "$CHECK_ONLY" ]; then
     # <path-in-source>, not <owner/repo>: the label key is the skill directory name.
-  python3 - "$REPO_ROOT/README.md" "$src_path" "$version" <<'PY'
+    python3 - "$REPO_ROOT/README.md" "$src_path" "$version" <<'PY'
 import re, sys, pathlib
 readme, src, version = pathlib.Path(sys.argv[1]), sys.argv[2], sys.argv[3]
 name = src.split("/")[-1]
@@ -94,6 +94,19 @@ PY
   fi
   rm -rf "$work"; trap - EXIT
 done
+
+if [ -z "$CHECK_ONLY" ] && [ "$changed" = 1 ]; then
+  # The catalog's own metadata.version is bumped whenever the catalog changes
+  # (README, maintainer notes) -- the mirror refresh counts, so do it here.
+  python3 - "$REPO_ROOT/.claude-plugin/marketplace.json" <<'PY'
+import json, sys, pathlib, re
+path = pathlib.Path(sys.argv[1])
+s = path.read_text()
+m = re.sub(r'("version":\s*")v?(\d+)\.(\d+)\.(\d+)(")', lambda x: f'{x[1]}{x[2]}.{x[3]}.{int(x[4])+1}{x[5]}', s, count=1)
+if m != s:
+    path.write_text(m); print(f"bump catalog metadata.version -> {json.loads(m)['metadata']['version']}")
+PY
+fi
 
 if [ -n "$CHECK_ONLY" ]; then
   [ -z "$stale" ] || { echo; echo "stale mirrors:$stale"; exit 1; }
