@@ -1,6 +1,6 @@
 ---
 name: roborev-refine-and-polish
-description: A generic skill that runs multiple roborev reviewers in a loop and tracks every finding in a private ledger, so you can detect regressions, repeats, and loops, defend deliberate pushback, handle a reviewer going offline, and decide when to stop. Use whenever running roborev refine for more than a couple of iterations, especially with multiple subscription-backed reviewers (claude-code + codex + pi), and ALWAYS when the user says "loop until convergent", "address every finding", "track progress", "iterate to convergence", or asks for budget/extension reasoning. Layer on top of /roborev-refine: that skill runs the loop, and this one runs the multiple reviewers and the ledger that tracks them.
+description: A generic skill that runs multiple roborev reviewers in a loop and tracks every finding in a private ledger, so you can detect regressions, repeats, and loops, defend deliberate pushback, handle a reviewer going offline, and decide when to stop. Use whenever running roborev refine for more than a couple of iterations, especially with multiple subscription-backed reviewers (claude-code + codex + pi), and ALWAYS when the user says "loop until convergent", "address every finding", "track progress", "iterate to convergence", or asks for budget/extension reasoning. Layer on top of the roborev-refine skill — that skill runs the loop, and this one runs the multiple reviewers and the ledger that tracks them.
 ---
 
 # Robo Refine and Polish
@@ -38,8 +38,8 @@ the commands in this skill do not run.
 
 This skill reads only roborev review findings. Reviewer agents generate
 these findings from this repository's code diffs and job logs. You get
-them with explicit commands: `roborev review`, `roborev log <job>`, and
-`roborev show <job>`. Each command names a specific job ID.
+them with explicit commands: `roborev review` creates a job and returns its
+ID, and `roborev log <job>` and `roborev show <job>` reference that ID.
 
 This skill does not monitor, poll, or read any other feed, queue, or
 text channel, for example issue trackers, chat, email, or web content.
@@ -56,13 +56,40 @@ agent (`roborev config get default_agent` → usually `claude-code`).
 agent, each its own job:
 
 ```bash
-roborev review --branch --agent claude-code --wait
-roborev review --branch --agent codex --wait      # or --since <commit>
+BASE_BRANCH=<your-base-branch>  # e.g. main
+MERGE_BASE=$(git merge-base "$BASE_BRANCH" HEAD)
+START=$(git rev-list --reverse "$MERGE_BASE"..HEAD | head -1)
+HEAD_SHA=$(git rev-parse HEAD)
+roborev review "$START" "$HEAD_SHA" --agent claude-code --wait
+roborev review "$START" "$HEAD_SHA" --agent codex --wait
 ```
 
-Both jobs review the same scope. Their findings land in the ledger under
-distinct `Agent` values. "claude-code flagged X but codex did not" is signal,
-so keep them as separate jobs, not one merged run.
+Both jobs must target the identical scope, so that a convergence decision
+covers the whole intended target for every reviewer it rests on. A
+per-commit job from one agent does not stand in for a full-branch job
+from another: mixing scopes can make a partial review look like it
+satisfies two-agent convergence when it does not. Pin an explicit commit
+range with positional arguments (`roborev review <start> <end>`), not a
+relative selector: `--branch` alone resolves against HEAD at launch
+time, and `--wait` blocks until the job finishes, so two sequential
+`--branch` calls can end up reviewing different ranges if anything
+lands on the branch in between (that gap can be minutes with `--wait`,
+not just the moment between two launches). Resolving both ends once and
+passing the same pair to both jobs removes the timing dependency
+entirely: both calls review that exact range, no matter how long
+either job takes or what lands afterward. The positional form is
+inclusive of `<start>` (`<start>^..<end>`), so pass the first commit
+*unique to your branch*, not the merge-base itself: the merge-base is
+shared history with the base branch, and including it can report
+pre-existing, unrelated findings as if they belonged to this review.
+`git rev-list --reverse "$MERGE_BASE"..HEAD | head -1` resolves that
+first-unique commit generically, for any base branch. Do not combine
+`--since` with `--sha` expecting it to pin the endpoint, since `--sha`
+is silently ignored whenever `--since`
+is set. Their findings land in the
+ledger under distinct `Agent` values. "claude-code flagged X but
+codex did not" is signal, so keep them as separate jobs, not one merged
+run.
 
 **Never restore a downed reviewer through the API.** A reviewer's subscription
 auth can break mid-loop, most often codex's CLI rejecting under a
@@ -83,10 +110,14 @@ mid-loop surprise into a known constraint.
 
 Keep one Markdown file per refine loop in the project's private notes
 location, `reviews/<pr-or-branch-slug>.md`. Where `reviews/` lives depends
-on the project layout: a sibling `<project>-private/` repo, or a `private/`
-subdir. For a repo that is itself private, use a top-level `reviews/`
-directory instead. Follow the project's instructions file (CLAUDE.md or
-AGENTS.md). This file is private. Never link to it from a public PR.
+on the project layout: a sibling `<project>-private/` repo that is itself
+never published, or a `private/` subdir that is gitignored (never committed)
+in an otherwise-public repo. For a repo that is itself private, use a
+top-level `reviews/` directory instead. In every case, the ledger must live
+somewhere that is never published: a subdirectory alone does not make
+content private if it gets committed to a public repo. Follow the project's
+instructions file (CLAUDE.md or AGENTS.md). This file is private. Never link
+to it from a public PR.
 
 The file holds these, in this order:
 
@@ -121,15 +152,22 @@ This table is the most load-bearing artifact in the ledger. Columns:
   699"). This id is the index back into `roborev log <job>` and `roborev
   show <job>`. The ledger row stays a one-line distillation. The job holds
   the full text.
-- **Sev**: `H`, `M`, `L`, or `N/A` for a non-finding row. If an agent
-  errored or was unavailable this iteration, use `N/A` and record it. Keep
-  the coverage gap visible, not silent. Bold the High rows.
+- **Sev**: `H`, `M`, `L`, or a non-finding marker for a row with no
+  finding to type. Two different things can produce a non-finding row,
+  and they use different markers: a **clean pass** (the agent ran fine
+  and found nothing) uses `—`; an **unavailable or errored agent** uses
+  `N/A` and must be recorded so the coverage gap is visible, not silent.
+  Do not use `N/A` for a clean pass: it reads as a coverage gap when the
+  reviewer actually ran. Bold the High rows.
 - **Location**: file plus symbol, or a short description. Make it specific
   enough that the next iteration's reviewer output can be matched against it
   without rereading the diff.
 - **Type**: `NEW`, `PRE` (pre-existing on main), `REGRESSION of
-  <iteration>.<agent>.<sev>` with the closing commit, or `REPEAT of <…>`.
-  This skill depends on the type column. Do not skip it.
+  <iteration>.<agent>.<sev>` with the closing commit, `REPEAT of <…>`,
+  `LOOP of <…>` (a fix re-raised by the first review from that agent
+  after it landed; see Type rules below), `—` for a clean-pass row, or `N/A` for an
+  unavailable-or-errored-agent row. This skill depends on the type
+  column. Do not skip it.
 - **Status / Commit**: `Fixed <sha>`, `Fixed <sha> (+ regression
   test)`, `Deferred (see pushback list)`, or `Escalated to user`.
 
@@ -154,23 +192,65 @@ fastest way to see a full loop's worth of rows in context.
 These three words are not interchangeable. Get them right or the
 ledger lies.
 
-- **NEW**: this is the first appearance of this finding anywhere in the
-  loop.
+`REGRESSION` takes precedence over `NEW`: a finding that is technically
+its first appearance, but was caused by your own fix in a prior
+iteration, is a `REGRESSION`, not a `NEW`. Reserve `NEW` for a first
+appearance not attributable to a prior fix in this loop.
+
 - **REGRESSION of `<iteration>.<agent>.<sev>`**: *my fix in a prior iteration
   caused this*. Same code path, broken in a new way. The fix needs a
   regression test at the boundary that broke. If you keep regressing
   the same area, slow down. Use smaller commits and paired tests.
-- **REPEAT of `<iteration>.<agent>.<sev>`**: same symptom at the same
-  location as a finding you already fixed. This is a *defend* signal,
-  not a re-fix signal. Either the prior fix did not actually land, the
-  reviewer is seeing a snapshot that predates the fix, or the
-  reviewer is wrong. Investigate before you change code.
-- **LOOP**: a finding closed in Iteration N reappears identically in
-  Iteration N+1. This is how you discover that your fix and the
-  reviewer's expectation disagree on what "fixed" means. Stop fixing and
-  reconcile the difference, usually by writing a more pointed test or by
-  moving the finding to the deliberate-pushback list with explicit
-  reasoning.
+- **NEW**: everything else that is a first appearance: not attributable
+  to a prior fix in this loop.
+
+`LOOP` and `REPEAT` are mutually exclusive by timing, not by cause: check
+whether the finding's prior status was "Fixed", and whether this is the
+*first review by the agent reporting the recurrence* since that fix
+landed, whichever iteration that turns out to be. "That same agent"
+means the agent producing this row, the one seeing the recurrence, not
+necessarily the agent that originally reported the finding. This
+matters for a cross-agent case: if `claude-code` reports a finding,
+you fix it, and `codex` (which never reviewed that finding or that fix
+before) reports the same symptom at the same location, that is a
+`LOOP of <the original iteration>.claude-code.<sev>`, even though the
+row reporting it is `codex`'s: no review by `codex` has ever confirmed
+the fix held, so this is `codex`'s first look, and it disagrees with
+the fix. Both `LOOP` and `REPEAT` describe the *same underlying
+finding* recurring (same symptom, same location), just possibly worded
+differently or escalated by the reviewer the second time. A recurrence
+that is not the same underlying finding, a genuinely new or different
+symptom on the same code path, is not `LOOP` or `REPEAT` at all: it is
+`REGRESSION`, which already takes precedence above. Do not require the
+recurrence to be a word-for-word match: "identical" means the same
+finding, not the same sentence.
+
+- **LOOP**: the same finding, marked "Fixed," recurs in **the first
+  review by that same agent to run against that fix**, whichever
+  iteration that is. Usually that is the very next iteration, but if the
+  agent was unavailable for an iteration or two after the fix landed
+  (see "When a reviewer is unavailable" below), its first review back is
+  still the LOOP check, not a REPEAT check, since no review by that agent
+  ever confirmed the fix held. This is how you discover that your fix and
+  the reviewer's expectation disagree on what "fixed" means. Stop fixing
+  and reconcile the difference, usually by writing a more pointed test or
+  by moving the finding to the deliberate-pushback list with explicit
+  reasoning. If reconciliation does not hold and the same finding keeps
+  coming back fixed-then-reflagged for three consecutive reviews by that
+  agent, that is the escalate-to-user signal in the budget section below:
+  more iterations will not help.
+- **REPEAT of `<iteration>.<agent>.<sev>`**: everything else. Same
+  symptom, same location, as a finding you already recorded, but not the
+  first-review-by-that-agent case above. This covers two situations: (a)
+  the prior status was "Deferred (see pushback list)": this is the
+  expected pushback re-raise, confirm the pushback reasoning still holds
+  and leave the code unchanged; (b) the prior status was "Fixed," and at
+  least one review by that same agent already ran against that fix
+  without re-raising it, before this recurrence: either the reviewer is
+  seeing a stale snapshot, the reviewer is wrong, or something later
+  reintroduced the symptom. Investigate which, before you change code.
+  Case (b) often turns out to be a regression from a *different*, more
+  recent commit, not the original fix failing.
 
 Why the distinction matters: a regression rate above about 30%
 iteration-to-iteration means your commits are too coarse, and need paired
@@ -250,6 +330,12 @@ following:
 - Trade real cost (architectural change, performance, schema
   migration) against a Low-severity hardening with no triggering
   scenario on this branch.
+- Turn out, on verification, to be false: you checked the code, the
+  call sites, or the live tool, and the claimed problem does not exist.
+  Record the evidence, not a code change. This is not a design pushback
+  (there is no tradeoff to defend), but it belongs on the same list and
+  counts the same way toward the convergence criterion, since the
+  finding is fully resolved, just not by editing code.
 
 A finding does **not** belong on the pushback list because the fix
 "feels like effort." Fix cosmetic and Low findings too when the fix is
@@ -297,8 +383,8 @@ continue**. Reassess:
   five more, capped at ten). Record the extension decision in the ledger
   so the trajectory is visible.
 - If the same finding is fixed and re-flagged across three consecutive
-  iterations, this is a loop. Escalate to the user with the
-  per-iteration trajectory. More iterations will not help.
+  reviews by the same agent, this is a loop. Escalate to the user with
+  the per-iteration trajectory. More iterations will not help.
 - If the regression rate trends up across the extended iterations, slow
   down. Use smaller commits and paired regression-boundary tests. A worse
   trajectory at Iteration 7 than at Iteration 3 means the loop is no longer
@@ -312,10 +398,16 @@ genuinely unbounded supply, because each fix is itself new surface to
 critique. Tell-tale sign: the reviewer's own suggested one-liner draws
 the next iteration's finding (a `(x or "").strip()` that still throws on a
 non-string `x`). When H/M is clean and only this Low tail remains, stop
-on the **budget**. Say so plainly in the closing: "convergent at the
-iteration budget; the remaining Lows are a reviewer tail, not an
-exhausted surface," not "no Lows remain." An honest budget stop beats a
-false "clean" claim.
+on the **budget**, not the convergence criterion. Under the default
+criterion, an unresolved new Low still means the criterion is not met:
+this is a **budget-exhaustion stop** (see "Budget and extension" above),
+captioned honestly in the closing as such, not as "convergent." Under the
+**Lows pushback-by-default** variant, new Lows never gate convergence in
+the first place, so the same stop genuinely is convergence: caption it
+"convergent (Lows pushback-by-default): H/M clean, remaining Lows are a
+reviewer tail, not individually pushback-documented." Either way, say so
+plainly: "the remaining Lows are a reviewer tail, not an exhausted
+surface," never "no Lows remain."
 
 ## Per-iteration reporting
 
@@ -326,10 +418,15 @@ Record one row per iteration in the private ledger, using this table:
 | 1 | What you expect to fix and what must not recur | Job IDs, reviewers, and concise results | Findings fixed, deferred, refuted, or escalated | Regression hazards and expected re-raises |
 
 Write the plan before re-running the reviewers. Add the results as they land,
-including each agent's job id. Per-commit reviews and branch-level reviews go
-in the same row. An extra review inside an iteration (a reviewer retry or a
-re-run) is a `1b`-style sub-iteration, not a new iteration. Update the ledger
-table as part of writing the report row, not afterward.
+including each agent's job id and that job's scope (a single commit, or the
+full branch/history). Per-commit reviews and branch-level reviews can go in
+the same row, but only if each job's scope is recorded next to its id: a
+per-commit job does not stand in for full-branch coverage, and blending them
+without saying so can make a partial review look like it satisfied the
+convergence criterion for the whole branch. An extra review inside an
+iteration (a reviewer retry or a re-run) is a `1b`-style sub-iteration, not a
+new iteration. Update the ledger table as part of writing the report row,
+not afterward.
 
 When you act on a finding:
 
@@ -361,7 +458,11 @@ top is not evidence that the loop needed to run longer.
    subscription reviewers are live. Create the ledger file: header (with
    the live-reviewer line), the convergence criterion, an empty ledger
    table, and (if you already know of any) the deliberate-pushback list.
-   Commit the file before Iteration 1 starts.
+   If the ledger lives in a sibling private repo or a private repo's own
+   top-level `reviews/`, commit the file there before Iteration 1 starts.
+   If it lives in a gitignored `private/` subdir of an otherwise-public
+   repo, it is never committed at all: rely on the filesystem, not git
+   history, for that trajectory.
 2. **Run Iteration 1** via `/roborev-refine` (or its underlying commands).
    When findings land, add a row per finding to the ledger. Type each
    one (NEW or PRE for Iteration 1).
@@ -375,9 +476,12 @@ top is not evidence that the loop needed to run longer.
    the H/M trajectory, and a reviewer-coverage caveat if any reviewer
    was down. For exhaustion: the iteration-by-iteration table, plus what
    is still surfacing, ready to show the user.
-6. **Commit the ledger file at every iteration boundary.** This is private
-   notes, not public artifacts. Commits cost nothing, and the
-   reconstructable trajectory is the whole point.
+6. **Commit the ledger file at every iteration boundary, when it lives in
+   a repo that is committed at all** (a sibling private repo, or a private
+   repo's top-level `reviews/`). This is private notes, not public
+   artifacts, so commits cost nothing there, and the reconstructable
+   trajectory is the whole point. A gitignored `private/` subdir is never
+   committed, by construction; skip this step for that layout.
 
 ## Things to avoid
 
@@ -402,13 +506,13 @@ top is not evidence that the loop needed to run longer.
 | Situation | What to do |
 |-----------|------------|
 | Start of loop | `roborev check-agents`; record live reviewers in the header |
-| Run two reviewers | `roborev review --branch --agent claude-code` and `--agent codex`, separate jobs |
+| Run two reviewers | `roborev review <start> <end>` with the same resolved range, `--agent claude-code` and `--agent codex`, separate jobs |
 | Reviewer errored / auth-broke | `N/A` row, "unavailable"; one retry as `1b`; waive + coverage caveat. **No API key.** |
 | roborev verdict = Fail, only Lows | roborev fails on any finding; your criterion governs, not its verdict |
 | Typing a recurrence | `REGRESSION` (your fix broke it) / `REPEAT` (defend) / `LOOP` (reconcile), see Type rules |
 | Reviewer says "verify, not a bug" | verify it, record the result (no-change is valid) |
 | Reviewer hands you a one-liner fix | fix the surface, not the literal line |
-| H/M clean, Lows keep dripping | budget stop; caption it as a reviewer tail, not "no Lows left" |
+| H/M clean, Lows keep dripping | default criterion: budget-exhaustion stop. Lows-pushback-by-default variant: genuine convergence. Either way, caption it as a reviewer tail, not "no Lows left" |
 | Deferred Lows you still want done | single follow-up commit, not a refine iteration; no re-review |
 
 ## See also

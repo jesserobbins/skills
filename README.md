@@ -37,7 +37,7 @@ Also on skills.sh: [`jesserobbins/greenroom`](https://www.skills.sh/jesserobbins
 
 Mirrored into this repo under `skills/greenroom`, refreshed from each release — see [MIRRORS.md](./MIRRORS.md). The source repo is canonical; report issues there.
 
-### [roborev-refine-and-polish](https://github.com/jesserobbins/refine-and-polish) — `0.2.1`
+### [roborev-refine-and-polish](https://github.com/jesserobbins/refine-and-polish) — `0.3.0`
 
 Keeps a long [roborev](https://roborev.io) refine loop honest: a private ledger tracking every finding across iterations and reviewers, so you can tell a regression from a repeat from a loop, defend a deliberate design call, and decide when to stop.
 
